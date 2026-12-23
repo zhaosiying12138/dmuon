@@ -54,6 +54,9 @@ def _defer_sharded_adamw_reduce_to_root() -> bool:
 
 
 def _group_has_sharded_adamw(group: object) -> bool:
+    cached = getattr(group, "_has_sharded_adamw", None)
+    if cached is not None:
+        return bool(cached)
     return any(
         bool(getattr(p, "uses_sharded_adamw", lambda: False)())
         for p in getattr(group, "params", ())
@@ -67,6 +70,9 @@ def _group_defers_to_root(group: object) -> bool:
     module boundaries that may not own hooks on every alias; reducing them at
     the outer backward boundary avoids any cross-boundary timing assumption.
     """
+    cached = getattr(group, "_has_alias_modules", None)
+    if cached is not None:
+        return bool(cached)
     return any(bool(getattr(p, "_alias_modules", ())) for p in getattr(group, "params", ()))
 
 
@@ -371,8 +377,8 @@ class DedicatedState:
             or getattr(group, "_defer_to_root", False)
             or _group_defers_to_root(group)
             or (
-                _defer_sharded_adamw_reduce_to_root()
-                and _group_has_sharded_adamw(group)
+                _group_has_sharded_adamw(group)
+                and _defer_sharded_adamw_reduce_to_root()
             )
         ):
             return
@@ -395,8 +401,8 @@ class DedicatedState:
         # Sharded AdamW clears full grads while materializing optimizer shards.
         # Run it only from the root callback so every autograd edge has finished.
         if (
-            _defer_sharded_adamw_reduce_to_root()
-            and _group_has_sharded_adamw(self.group)
+            _group_has_sharded_adamw(self.group)
+            and _defer_sharded_adamw_reduce_to_root()
             and not bool(getattr(self.comm_ctx, "_in_root_post_backward", False))
         ):
             return

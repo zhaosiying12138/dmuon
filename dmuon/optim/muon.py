@@ -325,6 +325,7 @@ class Muon(Optimizer):
         self._dp_to_muon_group_idx: dict[int, int] = {}
         self._dp_to_adamw_group_idx: dict[int, int] = {}
         self._adamw_param_to_group_idx: dict[int, int] = {}
+        self._compute_backend_cache: dict[tuple[object, str], object] = {}
 
         optimizer_groups = self._build_optimizer_param_groups(
             param_groups,
@@ -336,6 +337,16 @@ class Muon(Optimizer):
             adamw_weight_decay=adamw_weight_decay,
             adamw_eps=adamw_eps,
         )
+        # Refresh per-group cached route flags now that optimizer param-group
+        # routing is finalized, and precompute per-group owned param lists so
+        # the async step loop does not re-filter group.params every step.
+        self._group_owned_params: dict[int, tuple[list, list]] = {}
+        for state in iter_dedicated_states(model):
+            group = state.group
+            refresh = getattr(group, "_refresh_route_cache", None)
+            if refresh is not None:
+                refresh()
+            self._group_owned_params[id(group)] = self._compute_group_owned_params(group)
         defaults = dict(lr=lr, momentum=momentum, weight_decay=weight_decay)
         super().__init__(optimizer_groups, defaults)
 
@@ -547,10 +558,45 @@ class Muon(Optimizer):
 
     @staticmethod
     def _group_has_sharded_adamw_params(group) -> bool:
+        cached = getattr(group, "_has_sharded_adamw", None)
+        if cached is not None:
+            return bool(cached)
         return any(
             getattr(dp, "_dmuon_route", None) == "sharded_adamw"
             for dp in getattr(group, "params", ())
         )
+
+    def _compute_group_owned_params(self, group) -> tuple[list, list]:
+        group_params = getattr(group, "params", ())
+        owned_muon_params = [
+            dp
+            for dp in group_params
+            if getattr(dp, "is_owner", False) and id(dp) in self._dp_to_muon_group_idx
+        ]
+        owned_adamw_params = [
+            dp
+            for dp in group_params
+            if id(dp) in self._dp_to_adamw_group_idx
+            and self._dedicated_adamw_updates_on_this_rank(dp)
+        ]
+        return owned_muon_params, owned_adamw_params
+
+    def _owned_params_for_group(self, group) -> tuple[list, list]:
+        cache = getattr(self, "_group_owned_params", None)
+        if cache is not None:
+            entry = cache.get(id(group))
+            if entry is not None:
+                return entry
+            entry = self._compute_group_owned_params(group)
+            cache[id(group)] = entry
+            return entry
+        return self._compute_group_owned_params(group)
+
+    def add_param_group(self, param_group: dict) -> None:
+        super().add_param_group(param_group)
+        cache = getattr(self, "_group_owned_params", None)
+        if cache is not None:
+            cache.clear()
 
     @staticmethod
     def _group_has_hsdp_sharded_muon_params(group) -> bool:
@@ -1514,18 +1560,7 @@ class Muon(Optimizer):
             if needs_prepare:
                 wait_group_muon_grads(group)
 
-            group_params = list(getattr(group, "params", ()))
-            owned_muon_params = [
-                dp
-                for dp in group_params
-                if getattr(dp, "is_owner", False) and id(dp) in self._dp_to_muon_group_idx
-            ]
-            owned_adamw_params = [
-                dp
-                for dp in group_params
-                if id(dp) in self._dp_to_adamw_group_idx
-                and self._dedicated_adamw_updates_on_this_rank(dp)
-            ]
+            owned_muon_params, owned_adamw_params = self._owned_params_for_group(group)
             if owned_muon_params:
                 profile_token = self._profile_event_start("muon")
                 try:
@@ -1721,9 +1756,16 @@ class Muon(Optimizer):
             if dp_id not in self.state:
                 self.state[dp_id] = {}
             state = self.state[dp_id]
-            compute = resolve_compute_backend(
-                grad.device, getattr(self, "_compute_backend", "auto")
-            )
+            backend_cache = getattr(self, "_compute_backend_cache", None)
+            backend_name = getattr(self, "_compute_backend", "auto")
+            if backend_cache is not None:
+                cache_key = (grad.device, backend_name)
+                compute = backend_cache.get(cache_key)
+                if compute is None:
+                    compute = resolve_compute_backend(grad.device, backend_name)
+                    backend_cache[cache_key] = compute
+            else:
+                compute = resolve_compute_backend(grad.device, backend_name)
             with compute.momentum_input(
                 grad, state, _muon_state_dtype(dp, grad.dtype), mu, self._nesterov
             ) as ns_input:
@@ -1920,10 +1962,18 @@ class Muon(Optimizer):
             key = (state["step"], param.dtype, param.device, grad.dtype)
             buckets.setdefault(key, []).append((param, grad, state["exp_avg"], state["exp_avg_sq"]))
 
+        backend_cache = getattr(self, "_compute_backend_cache", None)
+        backend_name = getattr(self, "_compute_backend", "auto")
         for (step, _pdt, device, _gdt), items in buckets.items():
-            resolve_compute_backend(
-                device, getattr(self, "_compute_backend", "auto")
-            ).adamw_bucket_(items, step, lr, (beta1, beta2), wd, eps)
+            if backend_cache is not None:
+                cache_key = (device, backend_name)
+                compute = backend_cache.get(cache_key)
+                if compute is None:
+                    compute = resolve_compute_backend(device, backend_name)
+                    backend_cache[cache_key] = compute
+            else:
+                compute = resolve_compute_backend(device, backend_name)
+            compute.adamw_bucket_(items, step, lr, (beta1, beta2), wd, eps)
 
     def zero_grad(self, set_to_none: bool = True):
         """Clear gradients.

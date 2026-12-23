@@ -40,6 +40,8 @@ from dmuon._backends.fsdp2.group import (
     TPScatterState,
     _cached_tensor,
     _cached_tensor_list,
+    _foreach_add_buckets,
+    _foreach_copy_buckets,
     _profile_range,
     _split_for_scatter,
     _tp_gather_buffer_reuse_enabled,
@@ -200,17 +202,42 @@ class DedicatedParamGroupDDP:
         collective, matching FSDP2 path semantics.
         """
         if not self.reduce_grads_enabled:
-            # no_sync: accumulate full local gradients on every rank.
+            # no_sync: accumulate full local gradients on every rank using
+            # intra-group foreach batching to collapse per-parameter launches.
+            copy_buckets: dict[
+                tuple[torch.dtype, torch.device],
+                tuple[list[torch.Tensor], list[torch.Tensor]],
+            ] = {}
+            add_buckets: dict[
+                tuple[torch.dtype, torch.device],
+                tuple[list[torch.Tensor], list[torch.Tensor]],
+            ] = {}
             for p in self.params:
                 grad = p._orig_param.grad
                 if grad is None:
                     continue
-                grad = p.local_grad_for_reduce(grad)
-                if p._accumulated_grad is not None:
-                    p._accumulated_grad.add_(grad.data)
+                grad = p.local_grad_for_reduce(grad).data
+                acc = p._accumulated_grad
+                if acc is not None:
+                    if (
+                        acc.dtype == grad.dtype
+                        and acc.device == grad.device
+                        and acc.shape == grad.shape
+                    ):
+                        accs, grads = add_buckets.setdefault((acc.dtype, acc.device), ([], []))
+                        accs.append(acc)
+                        grads.append(grad)
+                    else:
+                        acc.add_(grad)
                 else:
-                    p._accumulated_grad = grad.data.clone()
+                    dst = torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
+                    dsts, srcs = copy_buckets.setdefault((grad.dtype, grad.device), ([], []))
+                    dsts.append(dst)
+                    srcs.append(grad)
+                    p._accumulated_grad = dst
                 p.clear_live_grad()
+            _foreach_copy_buckets(copy_buckets)
+            _foreach_add_buckets(add_buckets)
             return
 
         # Flush any pending reduce from a previous backward (gradient
@@ -219,15 +246,32 @@ class DedicatedParamGroupDDP:
             self.wait_for_reduce()
 
         # Merge any accumulated gradients from prior no_sync micro-batches.
+        merge_buckets: dict[
+            tuple[torch.dtype, torch.device],
+            tuple[list[torch.Tensor], list[torch.Tensor]],
+        ] = {}
         for p in self.params:
-            if p._accumulated_grad is not None:
+            acc = p._accumulated_grad
+            if acc is not None:
                 cur = p._orig_param.grad
                 if cur is not None:
-                    cur_local = p.local_grad_for_reduce(cur)
-                    cur_local.data.add_(p._accumulated_grad)
+                    cur_local = p.local_grad_for_reduce(cur).data
+                    if (
+                        cur_local.dtype == acc.dtype
+                        and cur_local.device == acc.device
+                        and cur_local.shape == acc.shape
+                    ):
+                        dsts, srcs = merge_buckets.setdefault(
+                            (cur_local.dtype, cur_local.device), ([], [])
+                        )
+                        dsts.append(cur_local)
+                        srcs.append(acc)
+                    else:
+                        cur_local.add_(acc)
                 else:
-                    p.set_live_grad_from_local(p._accumulated_grad.clone())
+                    p.set_live_grad_from_local(acc.clone())
                 p._accumulated_grad = None
+        _foreach_add_buckets(merge_buckets)
 
         reduce_stream = self.comm_ctx.reduce_stream
         reduce_stream.wait_stream(self._device_module.current_stream())

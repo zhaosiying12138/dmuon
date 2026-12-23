@@ -296,6 +296,57 @@ def _clear_raw_grad(p):
         p._layout_grad_owned = False
 
 
+def _foreach_copy_buckets(
+    buckets: dict[tuple[torch.dtype, torch.device], tuple[list[torch.Tensor], list[torch.Tensor]]],
+) -> None:
+    """Dispatch same-(dtype, device) copies in one multi-tensor kernel per bucket."""
+    for dsts, srcs in buckets.values():
+        if len(dsts) == 1:
+            dsts[0].copy_(srcs[0])
+        elif dsts:
+            torch._foreach_copy_(dsts, srcs)
+
+
+def _foreach_add_buckets(
+    buckets: dict[tuple[torch.dtype, torch.device], tuple[list[torch.Tensor], list[torch.Tensor]]],
+) -> None:
+    """Dispatch same-(dtype, device) in-place additions in one multi-tensor kernel per bucket."""
+    for dsts, srcs in buckets.values():
+        if len(dsts) == 1:
+            dsts[0].add_(srcs[0])
+        elif dsts:
+            torch._foreach_add_(dsts, srcs)
+
+
+def _prepare_grad_for_no_sync(p: DedicatedParam) -> tuple[torch.Tensor, bool]:
+    """Prepare a first-microbatch local gradient for ``no_sync`` accumulation.
+
+    Returns ``(grad, needs_copy)``:
+    - ``needs_copy=False`` when ``grad`` already owns private storage (allocated
+      by a dtype cast to ``_grad_dtype`` or by ``MatrixParamGroup.split_gradients``),
+      so it can be stashed directly as ``_accumulated_grad`` with zero extra copy.
+    - ``needs_copy=True`` when ``grad`` aliases ``Parameter.grad`` or a TP view;
+      callers batch copies across the group via ``_foreach_copy_buckets`` so the
+      stash remains isolated from caller-side mutations while collapsing N clone
+      launches into one multi-tensor kernel per ``(dtype, device)``.
+    """
+    raw_grad = _raw_grad(p)
+    assert raw_grad is not None
+    if raw_grad.device.type == "npu":
+        local_source = getattr(raw_grad, "_local_tensor", raw_grad)
+        if local_source is not raw_grad or not local_source.is_contiguous():
+            runtime = get_device_module(local_source.device)
+            local_source.record_stream(runtime.current_stream(local_source.device))
+    grad = p.local_grad_for_reduce(raw_grad.data)
+    if grad.device.type != "cpu":
+        grad.record_stream(get_device_module(grad.device).current_stream(grad.device))
+    if p._grad_dtype is not None and grad.dtype != p._grad_dtype:
+        return grad.to(p._grad_dtype), False
+    if getattr(p, "_layout_grad_owned", False):
+        return grad, False
+    return grad, True
+
+
 def _get_grad_for_reduce(
     p: DedicatedParam, *, merge_accumulated: bool = False, copy_borrowed: bool = False
 ) -> Optional[torch.Tensor]:
@@ -354,6 +405,9 @@ class DedicatedParamGroup:
         self.comm_ctx = comm_ctx
         self.device = params[0].device if params else comm_ctx.device
         self._device_module = get_device_module(self.device)
+
+        self._has_alias_modules: bool = any(bool(getattr(p, "_alias_modules", ())) for p in params)
+        self._refresh_route_cache()
 
         # Pre-group by owner so packed broadcasts / reduces can coalesce
         # all of an owner's params into a single NCCL call.  Phase A extends
@@ -544,6 +598,21 @@ class DedicatedParamGroup:
                 # Start in resharded state (storage freed)
                 free_storage(packed)
 
+    def _refresh_route_cache(self) -> None:
+        """Cache per-group parameter route subsets derived from ``_dmuon_route``.
+
+        Called once in ``__init__`` and refreshed by ``Muon`` after optimizer
+        param-group route validation. Avoids repeated O(P) scans on every
+        ``AccumulateGrad`` hook callback and every ``unshard()`` dispatch.
+        """
+        self._sharded_adamw_params: list[DedicatedParam] = [
+            p for p in self.params if _sharded_adamw_enabled(p)
+        ]
+        self._sharded_muon_params: list[DedicatedParam] = [
+            p for p in self.params if _sharded_muon_forward_enabled(p)
+        ]
+        self._has_sharded_adamw: bool = bool(self._sharded_adamw_params)
+
     # ---- unshard (broadcast) — dispatch phase ----
 
     @dynamo_disable
@@ -567,13 +636,15 @@ class DedicatedParamGroup:
         consume any still-pending async replicate broadcast here too so
         the copy-in below always reads fresh ``_owned_data``.
         """
+        record_profile = bool(self.comm_ctx.record_forward_profile)
         group_name = _group_profile_name(self)
         pending_tp_publish = self._tp_scatter_state is not None
         pending_replicate_publish = self._replicate_broadcast_state is not None
         pending_sharded_muon_publish = self._sharded_muon_publish_state is not None
-        if prefetch and (
+        has_pending_publish = (
             pending_tp_publish or pending_replicate_publish or pending_sharded_muon_publish
-        ):
+        )
+        if prefetch and has_pending_publish:
             tp_event = self._tp_scatter_state.event if self._tp_scatter_state is not None else None
             replicate_event = (
                 self._replicate_broadcast_state.event
@@ -604,17 +675,18 @@ class DedicatedParamGroup:
                 # its unshard starts as soon as the publish event becomes ready.
                 # Demand unshard still waits below; skipped prefetches retry
                 # from later hooks.
-                self.comm_ctx.record_forward_unshard_counter(
-                    group_name,
-                    prefetch_publish_not_ready_skips=1,
-                    prefetch_tp_publish_not_ready_skips=1 if tp_not_ready else 0,
-                    prefetch_replicate_publish_not_ready_skips=(1 if replicate_not_ready else 0),
-                    prefetch_sharded_muon_publish_not_ready_skips=(
-                        1 if sharded_muon_not_ready else 0
-                    ),
-                )
+                if record_profile:
+                    self.comm_ctx.record_forward_unshard_counter(
+                        group_name,
+                        prefetch_publish_not_ready_skips=1,
+                        prefetch_tp_publish_not_ready_skips=1 if tp_not_ready else 0,
+                        prefetch_replicate_publish_not_ready_skips=(1 if replicate_not_ready else 0),
+                        prefetch_sharded_muon_publish_not_ready_skips=(
+                            1 if sharded_muon_not_ready else 0
+                        ),
+                    )
                 return
-            if allow_unready_publish_wait and (
+            if record_profile and allow_unready_publish_wait and (
                 tp_not_ready or replicate_not_ready or sharded_muon_not_ready
             ):
                 self.comm_ctx.record_forward_unshard_counter(
@@ -628,40 +700,44 @@ class DedicatedParamGroup:
                         1 if sharded_muon_not_ready else 0
                     ),
                 )
-        publish_wait_stream = (
-            self.comm_ctx.broadcast_stream if prefetch else self._device_module.current_stream()
-        )
-        publish_wait_start = None
-        publish_wait_end = None
-        if self.comm_ctx.record_forward_profile:
-            publish_wait_start = self._device_module.Event(enable_timing=True)
-            publish_wait_end = self._device_module.Event(enable_timing=True)
-            publish_wait_start.record(publish_wait_stream)
-        if prefetch:
-            with _profile_range(f"dmuon.forward_prefetch_publish.{group_name}"):
-                self._pre_forward_prefetch_publish()
-        else:
-            with _profile_range(f"dmuon.pre_forward_wait.{group_name}"):
-                self._pre_forward_wait()
-        if publish_wait_start is not None and publish_wait_end is not None:
-            publish_wait_end.record(publish_wait_stream)
-            self.comm_ctx.record_forward_unshard_event(
-                group_name=group_name,
-                phase=("prefetch_publish_wait" if prefetch else "pre_forward_publish_wait"),
-                start=publish_wait_start,
-                end=publish_wait_end,
-                bytes=0,
-                prefetch=prefetch,
+        if has_pending_publish or record_profile:
+            publish_wait_stream = (
+                self.comm_ctx.broadcast_stream if prefetch else self._device_module.current_stream()
             )
+            publish_wait_start = None
+            publish_wait_end = None
+            if record_profile:
+                publish_wait_start = self._device_module.Event(enable_timing=True)
+                publish_wait_end = self._device_module.Event(enable_timing=True)
+                publish_wait_start.record(publish_wait_stream)
+            if prefetch:
+                with _profile_range(f"dmuon.forward_prefetch_publish.{group_name}"):
+                    self._pre_forward_prefetch_publish()
+            else:
+                with _profile_range(f"dmuon.pre_forward_wait.{group_name}"):
+                    self._pre_forward_wait()
+            if publish_wait_start is not None and publish_wait_end is not None:
+                publish_wait_end.record(publish_wait_stream)
+                self.comm_ctx.record_forward_unshard_event(
+                    group_name=group_name,
+                    phase=("prefetch_publish_wait" if prefetch else "pre_forward_publish_wait"),
+                    start=publish_wait_start,
+                    end=publish_wait_end,
+                    bytes=0,
+                    prefetch=prefetch,
+                )
         if self._is_unsharded:
-            self.comm_ctx.record_forward_unshard_counter(group_name, already_unsharded=1)
+            if record_profile:
+                self.comm_ctx.record_forward_unshard_counter(group_name, already_unsharded=1)
             return  # still unsharded from forward (reshard_after_forward=False)
         if self._broadcast_event is not None or self._sharded_adamw_unshard_event is not None:
-            if not prefetch:
+            if record_profile and not prefetch:
                 self.comm_ctx.record_forward_unshard_counter(group_name, prefetch_hits=1)
             return  # already dispatched, pending wait_for_unshard
 
-        sharded_muon_params = [p for p in self.params if _sharded_muon_forward_enabled(p)]
+        sharded_muon_params = getattr(self, "_sharded_muon_params", None)
+        if sharded_muon_params is None:
+            sharded_muon_params = [p for p in self.params if _sharded_muon_forward_enabled(p)]
         if sharded_muon_params and any(
             not bool(getattr(p, "_sharded_muon_initialized", False)) for p in sharded_muon_params
         ):
@@ -671,10 +747,11 @@ class DedicatedParamGroup:
                 # ranks; far prefetch may be skipped/retried differently across
                 # ranks, so it must not be allowed to introduce the first
                 # reduce-scatter sequence.
-                self.comm_ctx.record_forward_unshard_counter(
-                    group_name,
-                    prefetch_sharded_muon_publish_not_ready_skips=1,
-                )
+                if record_profile:
+                    self.comm_ctx.record_forward_unshard_counter(
+                        group_name,
+                        prefetch_sharded_muon_publish_not_ready_skips=1,
+                    )
                 return
             # Meta-init only materializes the full logical matrix on owner
             # shard columns.  The all-gather forward placement needs every
@@ -699,7 +776,7 @@ class DedicatedParamGroup:
         )
         wait_current_start = None
         wait_current_end = None
-        if self.comm_ctx.record_forward_profile:
+        if record_profile:
             wait_current_start = self._device_module.Event(enable_timing=True)
             wait_current_end = self._device_module.Event(enable_timing=True)
             wait_current_start.record(broadcast_stream)
@@ -716,7 +793,7 @@ class DedicatedParamGroup:
             )
         sharded_wait_current_start = None
         sharded_wait_current_end = None
-        if sharded_adamw_separate_stream and self.comm_ctx.record_forward_profile:
+        if sharded_adamw_separate_stream and record_profile:
             sharded_wait_current_start = self._device_module.Event(enable_timing=True)
             sharded_wait_current_end = self._device_module.Event(enable_timing=True)
             sharded_wait_current_start.record(sharded_adamw_stream)
@@ -737,52 +814,66 @@ class DedicatedParamGroup:
 
         dp_group = self._dp_group
         local_shard_rank = dp_group.rank()
-        sharded_adamw_params = [p for p in self.params if _sharded_adamw_enabled(p)]
-        owner_broadcast_bytes = sum(
-            int(packed_buf.numel() * packed_buf.element_size())
-            for packed_buf in self._packed_buf_by_owner.values()
-        )
+        sharded_adamw_params = getattr(self, "_sharded_adamw_params", None)
+        if sharded_adamw_params is None:
+            sharded_adamw_params = [p for p in self.params if _sharded_adamw_enabled(p)]
         matrices = getattr(self, "_matrix_params", None)
-        if matrices is not None:
-            owner_broadcast_bytes += matrices.payload_bytes
-        owner_broadcast_max_bucket_bytes = max(
-            (
+        owner_broadcast_bytes = 0
+        sharded_adamw_all_gather_bytes = 0
+        sharded_muon_all_gather_bytes = 0
+        if record_profile:
+            owner_broadcast_bytes = sum(
                 int(packed_buf.numel() * packed_buf.element_size())
                 for packed_buf in self._packed_buf_by_owner.values()
-            ),
-            default=0,
-        )
-        sharded_adamw_all_gather_bytes = sum(
-            int(p._sharded_adamw_full_padded.numel() * p._sharded_adamw_full_padded.element_size())
-            for p in sharded_adamw_params
-            if p._sharded_adamw_full_padded is not None
-        )
-        sharded_muon_all_gather_bytes = sum(
-            int(p._sharded_muon_full_padded.numel() * p._sharded_muon_full_padded.element_size())
-            for p in sharded_muon_params
-            if p._sharded_muon_full_padded is not None
-        )
-        total_unshard_bytes = (
-            owner_broadcast_bytes + sharded_adamw_all_gather_bytes + sharded_muon_all_gather_bytes
-        )
-        self._last_unshard_total_bytes = total_unshard_bytes
-        self._last_unshard_prefetch = bool(prefetch)
-        self.comm_ctx.record_forward_unshard_counter(
-            group_name,
-            dispatch_calls=1,
-            prefetch_dispatch_calls=1 if prefetch else 0,
-            demand_dispatch_calls=0 if prefetch else 1,
-            owner_broadcast_bytes=owner_broadcast_bytes,
-            owner_broadcast_max_bucket_bytes=owner_broadcast_max_bucket_bytes,
-            owner_broadcast_bucket_count=len(self._packed_buf_by_owner),
-            sharded_adamw_all_gather_bytes=sharded_adamw_all_gather_bytes,
-            sharded_adamw_param_count=len(sharded_adamw_params),
-            sharded_muon_all_gather_bytes=sharded_muon_all_gather_bytes,
-            sharded_muon_param_count=len(sharded_muon_params),
-            tp_publish_waits=1 if pending_tp_publish else 0,
-            replicate_publish_waits=1 if pending_replicate_publish else 0,
-            sharded_muon_publish_waits=1 if pending_sharded_muon_publish else 0,
-        )
+            )
+            if matrices is not None:
+                owner_broadcast_bytes += matrices.payload_bytes
+            owner_broadcast_max_bucket_bytes = max(
+                (
+                    int(packed_buf.numel() * packed_buf.element_size())
+                    for packed_buf in self._packed_buf_by_owner.values()
+                ),
+                default=0,
+            )
+            sharded_adamw_all_gather_bytes = sum(
+                int(
+                    p._sharded_adamw_full_padded.numel()
+                    * p._sharded_adamw_full_padded.element_size()
+                )
+                for p in sharded_adamw_params
+                if p._sharded_adamw_full_padded is not None
+            )
+            sharded_muon_all_gather_bytes = sum(
+                int(
+                    p._sharded_muon_full_padded.numel()
+                    * p._sharded_muon_full_padded.element_size()
+                )
+                for p in sharded_muon_params
+                if p._sharded_muon_full_padded is not None
+            )
+            total_unshard_bytes = (
+                owner_broadcast_bytes
+                + sharded_adamw_all_gather_bytes
+                + sharded_muon_all_gather_bytes
+            )
+            self._last_unshard_total_bytes = total_unshard_bytes
+            self._last_unshard_prefetch = bool(prefetch)
+            self.comm_ctx.record_forward_unshard_counter(
+                group_name,
+                dispatch_calls=1,
+                prefetch_dispatch_calls=1 if prefetch else 0,
+                demand_dispatch_calls=0 if prefetch else 1,
+                owner_broadcast_bytes=owner_broadcast_bytes,
+                owner_broadcast_max_bucket_bytes=owner_broadcast_max_bucket_bytes,
+                owner_broadcast_bucket_count=len(self._packed_buf_by_owner),
+                sharded_adamw_all_gather_bytes=sharded_adamw_all_gather_bytes,
+                sharded_adamw_param_count=len(sharded_adamw_params),
+                sharded_muon_all_gather_bytes=sharded_muon_all_gather_bytes,
+                sharded_muon_param_count=len(sharded_muon_params),
+                tp_publish_waits=1 if pending_tp_publish else 0,
+                replicate_publish_waits=1 if pending_replicate_publish else 0,
+                sharded_muon_publish_waits=1 if pending_sharded_muon_publish else 0,
+            )
         with self._device_module.stream(broadcast_stream):
             # Alloc + owner copy-in BEFORE coalescing: these ops execute
             # immediately on broadcast_stream. Wrapped in no_grad +
@@ -1102,15 +1193,59 @@ class DedicatedParamGroup:
             with self._device_module.stream(stream):
                 if getattr(self, "_matrix_params", None) is not None:
                     self._matrix_params.split_gradients()
+                # Batch same-(dtype, device) first-microbatch copies and
+                # subsequent-microbatch in-place additions so multi-parameter
+                # groups issue one fused multi-tensor kernel instead of O(P)
+                # per-parameter clone/add launches on every no_sync microbatch.
+                copy_buckets: dict[
+                    tuple[torch.dtype, torch.device],
+                    tuple[list[torch.Tensor], list[torch.Tensor]],
+                ] = {}
+                add_buckets: dict[
+                    tuple[torch.dtype, torch.device],
+                    tuple[list[torch.Tensor], list[torch.Tensor]],
+                ] = {}
                 for p in self.params:
                     if not p._is_unsharded or _raw_grad(p) is None:
                         continue
-                    grad = _get_grad_for_reduce(p, copy_borrowed=p._accumulated_grad is None)
-                    if p._accumulated_grad is not None:
-                        p._accumulated_grad.add_(grad)
+                    acc = p._accumulated_grad
+                    if acc is None:
+                        grad, needs_copy = _prepare_grad_for_no_sync(p)
+                        if needs_copy:
+                            if isinstance(grad, torch.Tensor):
+                                dst = torch.empty(
+                                    grad.shape, dtype=grad.dtype, device=grad.device
+                                )
+                                dsts, srcs = copy_buckets.setdefault(
+                                    (grad.dtype, grad.device), ([], [])
+                                )
+                                dsts.append(dst)
+                                srcs.append(grad)
+                                p._accumulated_grad = dst
+                            else:
+                                p._accumulated_grad = grad.clone()
+                        else:
+                            p._accumulated_grad = grad
                     else:
-                        p._accumulated_grad = grad
+                        grad = _get_grad_for_reduce(p, copy_borrowed=False)
+                        assert grad is not None
+                        if (
+                            isinstance(acc, torch.Tensor)
+                            and isinstance(grad, torch.Tensor)
+                            and acc.dtype == grad.dtype
+                            and acc.device == grad.device
+                            and acc.shape == grad.shape
+                        ):
+                            accs, grads = add_buckets.setdefault(
+                                (acc.dtype, acc.device), ([], [])
+                            )
+                            accs.append(acc)
+                            grads.append(grad)
+                        else:
+                            acc.add_(grad)
                     _clear_raw_grad(p)
+                _foreach_copy_buckets(copy_buckets)
+                _foreach_add_buckets(add_buckets)
             # Make accumulators visible to root callbacks/zero_grad/next step,
             # while retaining the normal asynchronous post-backward contract.
             self._stage1_reduce_event = stream.record_event()
@@ -2150,9 +2285,13 @@ class DedicatedParamGroup:
         # replicate broadcast event implicitly covers the scatter, but
         # we still wait the scatter event explicitly so the state tuple
         # (and its pinned TP-owner send refs) can be released.
+        tp_state = self._tp_scatter_state
+        state = self._replicate_broadcast_state
+        sharded_state = self._sharded_muon_publish_state
+        if tp_state is None and state is None and sharded_state is None:
+            return
         group_name = _group_profile_name(self)
         current_stream = self._device_module.current_stream()
-        tp_state = self._tp_scatter_state
         if tp_state is not None:
             start = end = None
             if self.comm_ctx.record_forward_profile:
@@ -2173,7 +2312,6 @@ class DedicatedParamGroup:
                 )
             self._tp_scatter_state = None
 
-        state = self._replicate_broadcast_state
         if state is not None:
             start = end = None
             if self.comm_ctx.record_forward_profile:
@@ -2194,7 +2332,6 @@ class DedicatedParamGroup:
                 )
             self._replicate_broadcast_state = None
 
-        sharded_state = self._sharded_muon_publish_state
         if sharded_state is None:
             return
 
