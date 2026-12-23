@@ -296,6 +296,36 @@ def _clear_raw_grad(p):
         p._layout_grad_owned = False
 
 
+# Maximum padding ratio (max_owner_numel * world_size / sum_numel) allowed
+# when coalescing per-owner unshard broadcasts into one flat AllGather or
+# per-owner grad reductions into one flat ReduceScatter. Groups exceeding
+# this ratio fall back to per-owner packed Broadcast / Reduce (zero padding).
+# NCCL already batches per-owner ops under dist._coalescing_manager with low
+# launch cost, so we keep padding <= 35% on CUDA; HCCL carries higher per-call
+# dispatch overhead and tolerates up to 50% padding. Module-level overrides
+# remain ``None`` in production and exist solely for deterministic test hooks.
+_COALESCED_AG_MAX_PAD_RATIO: Optional[float] = None
+_COALESCED_RS_MAX_PAD_RATIO: Optional[float] = None
+_COALESCED_CUDA_MAX_PAD_RATIO = 1.35
+_COALESCED_NPU_MAX_PAD_RATIO = 1.50
+# Below this pad ratio AllGather writes directly into the persistent unshard
+# buffer without an unpack copy; above it we gather into a transient stream
+# buffer and unpack into a tight (zero-padding) persistent unshard buffer.
+_TIGHT_AG_MIN_PAD_RATIO = 1.05
+
+
+def _effective_ag_max_pad_ratio(device: torch.device) -> float:
+    if _COALESCED_AG_MAX_PAD_RATIO is not None:
+        return float(_COALESCED_AG_MAX_PAD_RATIO)
+    return _COALESCED_NPU_MAX_PAD_RATIO if device.type == "npu" else _COALESCED_CUDA_MAX_PAD_RATIO
+
+
+def _effective_rs_max_pad_ratio(device: torch.device) -> float:
+    if _COALESCED_RS_MAX_PAD_RATIO is not None:
+        return float(_COALESCED_RS_MAX_PAD_RATIO)
+    return _COALESCED_NPU_MAX_PAD_RATIO if device.type == "npu" else _COALESCED_CUDA_MAX_PAD_RATIO
+
+
 # Ascend HCCL ReduceOp.AVG incurs extra collective-side scaling overhead
 # compared to ReduceOp.SUM followed by owner-side 1/world_size scaling (and
 # triggers a severe fallback path on HCCL reduce_scatter_tensor). For
@@ -593,6 +623,12 @@ class DedicatedParamGroup:
 
         self._packed_buf_by_owner: dict[OwnerCoord, torch.Tensor] = {}
         self._copy_in_dsts_by_owner: dict[OwnerCoord, list[torch.Tensor]] = {}
+        self._unshard_ag_buf: Optional[torch.Tensor] = None
+        self._unshard_ag_chunk_numel: int = 0
+        self._unshard_ag_my_owner_coord: Optional[OwnerCoord] = None
+        self._unshard_ag_my_params: list[DedicatedParam] = []
+        self._unshard_ag_tight: bool = False
+        self._unshard_ag_tight_slices: list[tuple[int, int, int]] = []
         self._copy_executor = CopyExecutor(
             device=self.device,
             dtypes=(self._comm_dtype, *(p._master_dtype or p._orig_dtype for p in params)),
@@ -602,7 +638,87 @@ class DedicatedParamGroup:
             if any(getattr(p, "matrix_parent", None) is not None for p in params)
             else None
         )
-        if self._comm_dtype is not None:
+        # Coalesced AllGather unshard: in 1D shard-only mode without TP-sharded
+        # parameters, replace K per-owner dist.broadcast launches with a single
+        # flat dist.all_gather_into_tensor whenever padding overhead stays within
+        # _COALESCED_AG_MAX_PAD_RATIO. When pad_ratio > _TIGHT_AG_MIN_PAD_RATIO,
+        # keep _unshard_ag_buf tightly sized to sum_numel (zero persistent
+        # padding HBM) and unpack valid slices from stream-local ag_recv scratch.
+        use_ag_unshard = False
+        has_tp_packed = any(
+            (getattr(p, "is_dtensor", False) or getattr(p, "tp_group", None) is not None)
+            for p in params
+            if _owner_packed_enabled(p)
+        )
+        if (
+            self._comm_dtype is not None
+            and self._dp_group is not None
+            and self._replicate_group is None
+            and not has_tp_packed
+            and hasattr(self._dp_group, "size")
+        ):
+            dp_ws = int(self._dp_group.size())
+            owner_shards = {owner[0] for owner in self._total_numel_by_owner}
+            if (
+                dp_ws > 1
+                and len(self._total_numel_by_owner) >= 2
+                and len(owner_shards) == len(self._total_numel_by_owner)
+            ):
+                max_chunk = max(self._total_numel_by_owner.values())
+                sum_numel = sum(self._total_numel_by_owner.values())
+                pad_ratio = (max_chunk * dp_ws) / max(1, sum_numel)
+                if max_chunk > 0 and pad_ratio <= _effective_ag_max_pad_ratio(self.device):
+                    use_ag_unshard = True
+                    use_tight = pad_ratio > _TIGHT_AG_MIN_PAD_RATIO
+                    self._unshard_ag_tight = use_tight
+                    self._unshard_ag_chunk_numel = max_chunk
+                    my_shard = int(self._dp_group.rank())
+                    ordered_owners = sorted(
+                        self._total_numel_by_owner.items(), key=lambda item: item[0][0]
+                    )
+                    if use_tight:
+                        ag_buf = torch.empty(
+                            sum_numel, dtype=self._comm_dtype, device=self.device
+                        )
+                        self._unshard_ag_buf = ag_buf
+                        tight_off = 0
+                        for owner, owner_numel in ordered_owners:
+                            self._unshard_ag_tight_slices.append(
+                                (owner[0], tight_off, owner_numel)
+                            )
+                            offset = tight_off
+                            for p in self._by_owner[owner]:
+                                if not _owner_packed_enabled(p):
+                                    continue
+                                p.bind_to_packed_buffer(ag_buf, offset)
+                                offset += p.numel
+                            tight_off += owner_numel
+                            if owner[0] == my_shard:
+                                self._unshard_ag_my_owner_coord = owner
+                        free_storage(ag_buf)
+                    else:
+                        ag_buf = torch.empty(
+                            dp_ws * max_chunk, dtype=self._comm_dtype, device=self.device
+                        )
+                        self._unshard_ag_buf = ag_buf
+                        for owner, _owner_numel in ordered_owners:
+                            offset = owner[0] * max_chunk
+                            for p in self._by_owner[owner]:
+                                if not _owner_packed_enabled(p):
+                                    continue
+                                p.bind_to_packed_buffer(ag_buf, offset)
+                                offset += p.numel
+                            if owner[0] == my_shard:
+                                self._unshard_ag_my_owner_coord = owner
+                        free_storage(ag_buf)
+                    if self._unshard_ag_my_owner_coord is not None:
+                        self._unshard_ag_my_params = [
+                            p
+                            for p in self._by_owner[self._unshard_ag_my_owner_coord]
+                            if _owner_packed_enabled(p)
+                        ]
+
+        if self._comm_dtype is not None and not use_ag_unshard:
             for owner, total_numel in self._total_numel_by_owner.items():
                 packed = torch.empty(total_numel, dtype=self._comm_dtype, device=self.device)
                 self._packed_buf_by_owner[owner] = packed
@@ -840,23 +956,30 @@ class DedicatedParamGroup:
         if sharded_adamw_params is None:
             sharded_adamw_params = [p for p in self.params if _sharded_adamw_enabled(p)]
         matrices = getattr(self, "_matrix_params", None)
+        ag_buf = getattr(self, "_unshard_ag_buf", None)
         owner_broadcast_bytes = 0
         sharded_adamw_all_gather_bytes = 0
         sharded_muon_all_gather_bytes = 0
         if record_profile:
-            owner_broadcast_bytes = sum(
-                int(packed_buf.numel() * packed_buf.element_size())
-                for packed_buf in self._packed_buf_by_owner.values()
-            )
-            if matrices is not None:
-                owner_broadcast_bytes += matrices.payload_bytes
-            owner_broadcast_max_bucket_bytes = max(
-                (
+            if ag_buf is not None:
+                owner_broadcast_bytes = int(ag_buf.numel() * ag_buf.element_size())
+                owner_broadcast_max_bucket_bytes = owner_broadcast_bytes
+                owner_broadcast_bucket_count = 1
+            else:
+                owner_broadcast_bytes = sum(
                     int(packed_buf.numel() * packed_buf.element_size())
                     for packed_buf in self._packed_buf_by_owner.values()
-                ),
-                default=0,
-            )
+                )
+                owner_broadcast_max_bucket_bytes = max(
+                    (
+                        int(packed_buf.numel() * packed_buf.element_size())
+                        for packed_buf in self._packed_buf_by_owner.values()
+                    ),
+                    default=0,
+                )
+                owner_broadcast_bucket_count = len(self._packed_buf_by_owner)
+            if matrices is not None:
+                owner_broadcast_bytes += matrices.payload_bytes
             sharded_adamw_all_gather_bytes = sum(
                 int(
                     p._sharded_adamw_full_padded.numel()
@@ -887,7 +1010,7 @@ class DedicatedParamGroup:
                 demand_dispatch_calls=0 if prefetch else 1,
                 owner_broadcast_bytes=owner_broadcast_bytes,
                 owner_broadcast_max_bucket_bytes=owner_broadcast_max_bucket_bytes,
-                owner_broadcast_bucket_count=len(self._packed_buf_by_owner),
+                owner_broadcast_bucket_count=owner_broadcast_bucket_count,
                 sharded_adamw_all_gather_bytes=sharded_adamw_all_gather_bytes,
                 sharded_adamw_param_count=len(sharded_adamw_params),
                 sharded_muon_all_gather_bytes=sharded_muon_all_gather_bytes,
@@ -897,33 +1020,57 @@ class DedicatedParamGroup:
                 sharded_muon_publish_waits=1 if pending_sharded_muon_publish else 0,
             )
         with self._device_module.stream(broadcast_stream):
-            # Alloc + owner copy-in BEFORE coalescing: these ops execute
+            # Alloc + owner copy-in BEFORE collectives: these ops execute
             # immediately on broadcast_stream. Wrapped in no_grad +
             # preserve_version_counter so autograd doesn't see the resize /
             # copy_ as an inplace modification of tensors in the compute graph.
-            for owner_coord, packed_buf in self._packed_buf_by_owner.items():
+            tasks = []
+            send_buf = None
+            if ag_buf is not None:
+                chunk_numel = self._unshard_ag_chunk_numel
                 with (
                     torch.no_grad(),
-                    torch.autograd._unsafe_preserve_version_counter(packed_buf),
+                    torch.autograd._unsafe_preserve_version_counter(ag_buf),
                 ):
-                    alloc_storage(packed_buf)
+                    alloc_storage(ag_buf)
+                # Transient stream-ordered send buffer: allocated directly on
+                # broadcast_stream without calling record_stream(broadcast_stream),
+                # so the caching allocator recycles a single FIFO block across
+                # layers instead of pinning multi-layer deferred-event limbo
+                # blocks or permanent scratch HBM on comm_ctx.
+                send_buf = torch.empty(chunk_numel, dtype=ag_buf.dtype, device=self.device)
+                off = 0
+                for p in self._unshard_ag_my_params:
+                    tasks.append(CopyTask(p._owned_data, send_buf.narrow(0, off, p.numel)))
+                    off += p.numel
+                if off < chunk_numel:
+                    send_buf.narrow(0, off, chunk_numel - off).zero_()
+            else:
+                for owner_coord, packed_buf in self._packed_buf_by_owner.items():
+                    with (
+                        torch.no_grad(),
+                        torch.autograd._unsafe_preserve_version_counter(packed_buf),
+                    ):
+                        alloc_storage(packed_buf)
+                for owner, destinations in self._copy_in_dsts_by_owner.items():
+                    if owner[0] == local_shard_rank:
+                        sources = [
+                            p._owned_data
+                            for p in self._by_owner[owner]
+                            if _owner_packed_enabled(p)
+                        ]
+                        tasks.extend(
+                            CopyTask(source, destination)
+                            for source, destination in zip(sources, destinations)
+                        )
 
             # One batch includes ordinary parameters and logical matrices.
             if matrices is not None:
                 matrices.allocate()
-            tasks = []
-            for owner, destinations in self._copy_in_dsts_by_owner.items():
-                if owner[0] == local_shard_rank:
-                    sources = [
-                        p._owned_data for p in self._by_owner[owner] if _owner_packed_enabled(p)
-                    ]
-                    tasks.extend(
-                        CopyTask(source, destination)
-                        for source, destination in zip(sources, destinations)
-                    )
-            if matrices is not None:
                 tasks.extend(matrices.copy_in_tasks(local_shard_rank))
             with ExitStack() as stack:
+                if ag_buf is not None:
+                    stack.enter_context(torch.autograd._unsafe_preserve_version_counter(ag_buf))
                 for buffer in self._packed_buf_by_owner.values():
                     stack.enter_context(torch.autograd._unsafe_preserve_version_counter(buffer))
                 if matrices is not None:
@@ -933,10 +1080,57 @@ class DedicatedParamGroup:
             if matrices is not None:
                 matrices.broadcast(dp_group, self._global_owner_ranks, self.device)
 
-            if self._packed_buf_by_owner:
+            if ag_buf is not None:
+                assert send_buf is not None
                 owner_start = None
                 owner_end = None
-                if self.comm_ctx.record_forward_profile:
+                if record_profile:
+                    owner_start = self._device_module.Event(enable_timing=True)
+                    owner_end = self._device_module.Event(enable_timing=True)
+                    owner_start.record(broadcast_stream)
+                if self._unshard_ag_tight:
+                    chunk_numel = self._unshard_ag_chunk_numel
+                    # Stream-ordered on broadcast_stream (never read on another
+                    # stream): avoid self-recording broadcast_stream so the
+                    # allocator reuses one FIFO block across all Tight-AG layers.
+                    recv_buf = torch.empty(
+                        int(dp_group.size()) * chunk_numel,
+                        dtype=ag_buf.dtype,
+                        device=self.device,
+                    )
+                    with _profile_range(f"dmuon.unshard_all_gather.owner.dispatch.{group_name}"):
+                        dist.all_gather_into_tensor(recv_buf, send_buf, group=dp_group)
+                    unpack_tasks = [
+                        CopyTask(
+                            recv_buf.narrow(0, o_shard * chunk_numel, o_numel),
+                            ag_buf.narrow(0, t_off, o_numel),
+                        )
+                        for o_shard, t_off, o_numel in self._unshard_ag_tight_slices
+                        if o_numel > 0
+                    ]
+                    if unpack_tasks:
+                        with (
+                            torch.no_grad(),
+                            torch.autograd._unsafe_preserve_version_counter(ag_buf),
+                        ):
+                            self._copy_executor.run(unpack_tasks, validate=False)
+                else:
+                    with _profile_range(f"dmuon.unshard_all_gather.owner.dispatch.{group_name}"):
+                        dist.all_gather_into_tensor(ag_buf, send_buf, group=dp_group)
+                if owner_start is not None and owner_end is not None:
+                    owner_end.record(broadcast_stream)
+                    self.comm_ctx.record_forward_unshard_event(
+                        group_name=group_name,
+                        phase="owner_broadcast_dispatch",
+                        start=owner_start,
+                        end=owner_end,
+                        bytes=owner_broadcast_bytes,
+                        prefetch=prefetch,
+                    )
+            elif self._packed_buf_by_owner:
+                owner_start = None
+                owner_end = None
+                if record_profile:
                     owner_start = self._device_module.Event(enable_timing=True)
                     owner_end = self._device_module.Event(enable_timing=True)
                     owner_start.record(broadcast_stream)
@@ -1144,6 +1338,13 @@ class DedicatedParamGroup:
             self._matrix_params.release()
         from dmuon._core.internal_utils import free_storage
 
+        ag_buf = getattr(self, "_unshard_ag_buf", None)
+        if ag_buf is not None:
+            with (
+                torch.no_grad(),
+                torch.autograd._unsafe_preserve_version_counter(ag_buf),
+            ):
+                free_storage(ag_buf)
         for packed_buf in self._packed_buf_by_owner.values():
             with (
                 torch.no_grad(),
@@ -1299,7 +1500,6 @@ class DedicatedParamGroup:
         sharded_stage2_pending: list[tuple[torch.Tensor, DedicatedParam]] = []
         dp_group = self._dp_group
         my_shard_rank = dp_group.rank()
-        dp_ws = int(dp_group.size()) if hasattr(dp_group, "size") else 1
 
         group_name = str(getattr(self, "_debug_name", None) or f"group_{id(self):x}")
 
@@ -1323,7 +1523,168 @@ class DedicatedParamGroup:
                         or (p._is_unsharded and _raw_grad(p) is not None)
                     )
                 ]
-                if normal_work:
+                dp_ws = int(dp_group.size()) if hasattr(dp_group, "size") else 1
+                use_coalesced_reduce = (
+                    dp_ws > 1
+                    and bool(normal_work)
+                    and all(
+                        getattr(p, "dp_group", None) is dp_group
+                        and getattr(p, "tp_group", None) is None
+                        and not getattr(p, "is_dtensor", False)
+                        for p in normal_work
+                    )
+                )
+                if normal_work and use_coalesced_reduce:
+                    # Coalesced Stage-1 gradient reduction: group active params
+                    # by (dtype, device) and owner_shard, then pick either a
+                    # single flat reduce_scatter_tensor (when >=2 owners,
+                    # non-HSDP, and pad_ratio <= _COALESCED_RS_MAX_PAD_RATIO)
+                    # or zero-padding per-owner packed dist.reduce (preserving
+                    # zero-copy transfer for single-param owners).
+                    by_dtype_dev: dict[
+                        tuple[torch.dtype, torch.device],
+                        dict[int, list[tuple[DedicatedParam, torch.Tensor]]],
+                    ] = {}
+                    for p in normal_work:
+                        if p._accumulated_grad is not None and p._accumulated_grad.device.type != "cpu":
+                            p._accumulated_grad.record_stream(reduce_stream)
+                        grad = _get_grad_for_reduce(p, merge_accumulated=True)
+                        assert grad is not None
+                        grad = grad.contiguous()
+                        if grad.device.type != "cpu":
+                            grad.record_stream(reduce_stream)
+                        _clear_raw_grad(p)
+                        by_dtype_dev.setdefault((grad.dtype, grad.device), {}).setdefault(
+                            p.owner_shard, []
+                        ).append((p, grad))
+
+                    for (g_dtype, g_dev), owner_map in by_dtype_dev.items():
+                        owner_numels = {
+                            owner_s: sum(g.numel() for _, g in entries)
+                            for owner_s, entries in owner_map.items()
+                        }
+                        total_numel = sum(owner_numels.values())
+                        max_chunk = max(owner_numels.values())
+                        pad_ratio = (max_chunk * dp_ws) / max(1, total_numel)
+                        can_rs = (
+                            len(owner_map) >= 2
+                            and pad_ratio <= _effective_rs_max_pad_ratio(g_dev)
+                            and not has_replicate
+                            and not replicate_gated
+                        )
+                        rs_postscale = _use_npu_sum_postscale(g_dev, reduce_op, dp_ws, g_dtype)
+                        wire_op = dist.ReduceOp.SUM if rs_postscale else reduce_op
+                        inv_dp_ws = 1.0 / float(dp_ws)
+                        if can_rs:
+                            # Allocate transient stream-ordered RS buffers directly
+                            # on reduce_stream (no same-stream record_stream) so
+                            # in_flat recycles a single FIFO block across layers
+                            # instead of locking multi-layer deferred-event limbo
+                            # blocks or pinning permanent scratch on comm_ctx.
+                            # Owner views into out_chunk stay alive in
+                            # _pending_reduce and call record_stream(target_stream)
+                            # in wait_for_reduce() at the cross-stream handoff.
+                            # Tail slices are batch-zeroed below so recycled blocks
+                            # never carry stale Inf/NaN into arithmetic RS.
+                            in_flat = torch.empty(dp_ws * max_chunk, dtype=g_dtype, device=g_dev)
+                            out_chunk = torch.empty(max_chunk, dtype=g_dtype, device=g_dev)
+                            copy_dsts: list[torch.Tensor] = []
+                            copy_srcs: list[torch.Tensor] = []
+                            tail_slices: list[torch.Tensor] = []
+                            for owner_s in range(dp_ws):
+                                base_off = owner_s * max_chunk
+                                off = base_off
+                                for _p, g in owner_map.get(owner_s, ()):
+                                    n = g.numel()
+                                    copy_dsts.append(in_flat.narrow(0, off, n))
+                                    copy_srcs.append(g.view(-1))
+                                    off += n
+                                tail = (base_off + max_chunk) - off
+                                if tail > 0:
+                                    tail_slices.append(in_flat.narrow(0, off, tail))
+                            if len(copy_dsts) == 1:
+                                copy_dsts[0].copy_(copy_srcs[0])
+                            elif copy_dsts:
+                                torch._foreach_copy_(copy_dsts, copy_srcs)
+                            # Zero unused padding slices in one batched launch
+                            # so arithmetic reduce_scatter never re-sums stale
+                            # Inf/NaN from a recycled allocator block into
+                            # hardware float-status registers.
+                            if len(tail_slices) == 1:
+                                tail_slices[0].zero_()
+                            elif tail_slices:
+                                torch._foreach_zero_(tail_slices)
+                            dist.reduce_scatter_tensor(
+                                out_chunk,
+                                in_flat,
+                                op=wire_op,
+                                group=dp_group,
+                            )
+                            my_entries = owner_map.get(my_shard_rank, ())
+                            my_numel = owner_numels.get(my_shard_rank, 0)
+                            if my_numel > 0:
+                                # out_chunk is owned per-group (never overwritten
+                                # by subsequent groups) and cloned into
+                                # _reduced_grad in wait_for_reduce(), so owner
+                                # views avoid a redundant full-layer unpack copy.
+                                src_view = out_chunk.narrow(0, 0, my_numel)
+                                if rs_postscale:
+                                    src_view.mul_(inv_dp_ws)
+                                off = 0
+                                for p, g in my_entries:
+                                    n = g.numel()
+                                    self._pending_reduce.append((src_view.narrow(0, off, n), [p]))
+                                    off += n
+                        else:
+                            packed_items: list[
+                                tuple[int, torch.Tensor, list[tuple[DedicatedParam, torch.Tensor]]]
+                            ] = []
+                            for owner_s, entries in sorted(owner_map.items()):
+                                if len(entries) == 1:
+                                    # Zero-copy fast path preserves single-param
+                                    # accumulator storage ownership.
+                                    packed = entries[0][1].view(-1)
+                                else:
+                                    # Stream-ordered on reduce_stream (owner views
+                                    # call record_stream(target_stream) in
+                                    # wait_for_reduce(); non-owner refs stay in
+                                    # _pending_reduce until Stage-1 compaction).
+                                    packed = torch.empty(
+                                        owner_numels[owner_s], dtype=g_dtype, device=g_dev
+                                    )
+                                    dsts: list[torch.Tensor] = []
+                                    srcs: list[torch.Tensor] = []
+                                    off = 0
+                                    for _p, g in entries:
+                                        n = g.numel()
+                                        dsts.append(packed.narrow(0, off, n))
+                                        srcs.append(g.view(-1))
+                                        off += n
+                                    torch._foreach_copy_(dsts, srcs)
+                                packed_items.append((owner_s, packed, entries))
+
+                            with dist._coalescing_manager(group=dp_group, device=self.device):
+                                for _owner_s, packed, entries in packed_items:
+                                    first_p = entries[0][0]
+                                    dist.reduce(
+                                        packed,
+                                        dst=self._global_owner_ranks[first_p.owner_rank],
+                                        op=wire_op,
+                                        group=dp_group,
+                                    )
+
+                            for owner_s, packed, entries in packed_items:
+                                if rs_postscale and my_shard_rank == owner_s:
+                                    packed.mul_(inv_dp_ws)
+                                off = 0
+                                for p, g in entries:
+                                    n = g.numel()
+                                    sl = packed.narrow(0, off, n)
+                                    off += n
+                                    self._pending_reduce.append((sl, [p]))
+                                    if has_replicate and my_shard_rank == owner_s:
+                                        stage2_pending.append((sl.view(p._orig_size), p))
+                elif normal_work:
                     owner_postscale: dict[tuple[torch.dtype, torch.device], list[torch.Tensor]] = {}
                     with dist._coalescing_manager(group=dp_group, device=self.device):
                         for p in normal_work:

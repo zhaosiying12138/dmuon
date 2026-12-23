@@ -27,8 +27,8 @@ Neither is acceptable at scale. DMuon eliminates both via dedicated ownership.
 In DMuon, **one rank owns each Muon-target parameter's full lifecycle**:
 
 - **Init**: owner allocates `_owned_data` (the authoritative full-precision copy); other ranks hold lightweight placeholder `Parameter` objects.
-- **Forward**: owner broadcasts `_owned_data` to shard peers via one NCCL call per owner (coalesced via `dist._coalescing_manager`).
-- **Backward**: each rank accumulates a partial gradient; a `dist.reduce` to the owner sends the averaged gradient.
+- **Forward**: owners materialize `_owned_data` to shard peers via a single flat `dist.all_gather_into_tensor` for balanced 1D multi-owner groups (Tight-AG unpacks into a zero-padding persistent buffer when padded), falling back to per-owner `dist.broadcast` (coalesced via `dist._coalescing_manager`) for HSDP, TP, or lopsided groups.
+- **Backward**: each rank accumulates a partial gradient; balanced 1D multi-owner groups reduce in one flat `dist.reduce_scatter_tensor`, falling back to per-owner packed `dist.reduce` otherwise (on Ascend NPU, `ReduceOp.AVG` lowers to `ReduceOp.SUM` plus owner-side `1/world_size` scaling).
 - **Optimizer step**: only the owner runs Newton-Schulz + momentum + weight-decay + parameter update, operating entirely on local memory.
 - **Post-step** (HSDP): owner broadcasts the updated `_owned_data` to replicate peers via the inter-node replicate group.
 
@@ -133,7 +133,7 @@ stateDiagram-v2
 
 **Step n, forward:**
 
-1. Layer `i`'s `_pre_forward` hook fires. It first calls `_pre_forward_wait()` to consume any pending async replicate broadcast from step `n-1` (HSDP only). Then `unshard()` allocates the packed buffer storage and dispatches NCCL broadcasts (per owner, coalesced) on `broadcast_stream`. Simultaneously, a forward-prefetch dispatches layer `i+1`'s broadcast.
+1. Layer `i`'s `_pre_forward` hook fires. It first calls `_pre_forward_wait()` to consume any pending async replicate broadcast from step `n-1` (HSDP only). Then `unshard()` allocates the packed buffer storage and dispatches either a single flat `all_gather_into_tensor` (for balanced 1D multi-owner groups) or coalesced per-owner broadcasts on `broadcast_stream`. Simultaneously, a forward-prefetch dispatches layer `i+1`'s unshard.
 2. `wait_for_unshard()` places a GPU-side event wait on the current stream — the compute kernel queue stalls until broadcasts land.
 3. Forward compute runs with full parameters on every rank.
 4. `_post_forward` fires: in **DMuon-Z3** mode, `reshard()` frees the packed buffer storage (mirrors FSDP2's ZeRO-3). In **DMuon-Z2** mode (`reshard_after_forward=False`), the packed buffer stays resident, eliminating the backward re-broadcast.
@@ -142,7 +142,7 @@ stateDiagram-v2
 
 5. `_DedicatedPreBackward.backward` fires (registered on the forward output). It calls `unshard()` + `wait_for_unshard()` — a no-op in DMuon-Z2 since the buffer is already live. It also queues the autograd-engine root callback fallback.
 6. Backward compute runs; autograd deposits gradients onto `_unsharded_param.grad` (persistent Parameter object — Phase 2 reuse means no grad-transfer step is needed).
-7. `_DedicatedPostBackward.backward` fires (registered on the forward input): `reduce_grads()` dispatches stage-1 shard-reduce on `reduce_stream` (coalesced per owner), then stage-2 replicate-reduce on `replicate_broadcast_stream` (HSDP only). `reshard()` frees storage.
+7. `_DedicatedPostBackward.backward` fires (registered on the forward input): `reduce_grads()` dispatches stage-1 shard-reduce on `reduce_stream` (a single flat `reduce_scatter_tensor` for balanced 1D multi-owner groups, or per-owner packed `dist.reduce`), then stage-2 replicate-reduce on `replicate_broadcast_stream` (HSDP only). `reshard()` frees storage.
 
 **Step n, optimizer:**
 
@@ -181,7 +181,7 @@ Each rank belongs to exactly one `shard_group` (size `G`) and one `replicate_gro
 
 Gradient averaging in HSDP is a pipeline of two independent reduces:
 
-1. **Stage 1 — shard reduce** (`dist.reduce`, `ReduceOp.AVG`, on `dp_group`): averages gradient across the `G` ranks in one replicate row, landing the shard-averaged result on the shard-owner rank. Runs on `reduce_stream` (high priority, intra-node NVLink).
+1. **Stage 1 — shard reduce** (`dist.reduce` on `dp_group`, lowering `ReduceOp.AVG` to `ReduceOp.SUM` + owner `1/G` scaling on Ascend NPU; 1D shard-only balanced groups coalesce Stage 1 into `dist.reduce_scatter_tensor`): averages gradient across the `G` ranks in one replicate row, landing the shard-averaged result on the shard-owner rank. Runs on `reduce_stream` (high priority, intra-node NVLink).
 2. **Stage 2 — replicate reduce** (`dist.reduce`, `ReduceOp.AVG`, on `replicate_group`): averages the stage-1 outputs across the `R` replicate rows, landing the globally averaged gradient on the global owner rank. Runs on `replicate_broadcast_stream` (default priority, inter-node IB/RoCE).
 
 Net divisor is `G·R`, which equals a single all-reduce over the world. The two-stage pipeline uses disjoint streams so stage-1 and stage-2 of different layers can overlap.

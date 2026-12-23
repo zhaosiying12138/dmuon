@@ -27,8 +27,8 @@ $$X_{t+1} = \alpha X_t + \beta X_t X_t^\top X_t + \gamma X_t (X_t^\top X_t)^2$$
 在 DMuon 中，**每个 Muon 目标参数的完整生命周期归属于唯一一个 rank**：
 
 - **初始化**：归属 rank（owner）分配 `_owned_data`（权威的全精度副本）；其他 rank 持有轻量的占位符 `Parameter` 对象。
-- **前向传播**：owner 通过单次 NCCL 调用（借助 `dist._coalescing_manager` 合并）将 `_owned_data` 广播给同分片组的所有 rank。
-- **反向传播**：每个 rank 各自累积局部梯度，再通过 `dist.reduce` 将均值梯度发送给 owner。
+- **前向传播**：对于均衡的 1D 多 owner 分组，通过单次平坦 `dist.all_gather_into_tensor` 将 `_owned_data` 物化给同分片组的所有 rank（存在填充时通过 Tight-AG 解包到零填充持久化缓冲区）；在 HSDP、TP 或高度不均衡分组下回退为按 owner 合并的 `dist.broadcast`（借助 `dist._coalescing_manager`）。
+- **反向传播**：每个 rank 各自累积局部梯度；均衡的 1D 多 owner 分组通过单次平坦 `dist.reduce_scatter_tensor` 归约至各 owner，其余场景按 owner 打包后通过 `dist.reduce` 发送（在 Ascend NPU 上将 `ReduceOp.AVG` 下沉为 `ReduceOp.SUM` 加 owner 侧 `1/world_size` 缩放）。
 - **优化器步进**：仅 owner 在本地内存上运行 Newton-Schulz + 动量 + 权重衰减 + 参数更新，无需任何通信。
 - **步进后广播**（HSDP）：owner 通过跨节点 replicate 组将更新后的 `_owned_data` 广播给同分片列的其他 rank。
 
@@ -133,7 +133,7 @@ stateDiagram-v2
 
 **步骤 n，前向传播：**
 
-1. 第 `i` 层的 `_pre_forward` Hook 触发。首先调用 `_pre_forward_wait()` 消费步骤 `n-1` 遗留的异步 replicate 广播（仅 HSDP）。然后 `unshard()` 分配打包缓冲区 storage 并在 `broadcast_stream` 上派发 NCCL 广播（按 owner 合并）。同时，前向预取（forward prefetch）派发第 `i+1` 层的广播。
+1. 第 `i` 层的 `_pre_forward` Hook 触发。首先调用 `_pre_forward_wait()` 消费步骤 `n-1` 遗留的异步 replicate 广播（仅 HSDP）。然后 `unshard()` 分配打包缓冲区 storage，并在 `broadcast_stream` 上派发单次平坦 `all_gather_into_tensor`（均衡 1D 多 owner 分组）或按 owner 合并的广播。同时，前向预取（forward prefetch）派发第 `i+1` 层的 unshard。
 2. `wait_for_unshard()` 在当前流上设置 GPU 侧事件等待——计算内核队列阻塞直至广播完成。
 3. 每个 rank 均使用完整参数执行前向计算。
 4. `_post_forward` 触发：在 **DMuon-Z3** 模式下，`reshard()` 释放打包缓冲区 storage（对应 FSDP2 的 ZeRO-3）。在 **DMuon-Z2** 模式（`reshard_after_forward=False`）下，打包缓冲区保持驻留，消除反向重广播。
@@ -142,7 +142,7 @@ stateDiagram-v2
 
 5. 注册于前向输出的 `_DedicatedPreBackward.backward` 触发，调用 `unshard()` + `wait_for_unshard()`——DMuon-Z2 下为空操作（缓冲区已存活）。同时将 autograd 引擎根回调入队作为兜底。
 6. 反向计算执行；autograd 将梯度写入 `_unsharded_param.grad`（持久化 Parameter 对象——Phase 2 参数复用意味着无需梯度转移步骤）。
-7. 注册于前向输入的 `_DedicatedPostBackward.backward` 触发：`reduce_grads()` 在 `reduce_stream` 上派发阶段一分片 reduce（按 owner 合并），在 `replicate_broadcast_stream` 上派发阶段二 replicate reduce（仅 HSDP）。`reshard()` 释放 storage。
+7. 注册于前向输入的 `_DedicatedPostBackward.backward` 触发：`reduce_grads()` 在 `reduce_stream` 上派发阶段一分片归约（均衡 1D 多 owner 分组使用单次 `reduce_scatter_tensor`，其余按 owner 打包 `dist.reduce`），在 `replicate_broadcast_stream` 上派发阶段二 replicate reduce（仅 HSDP）。`reshard()` 释放 storage。
 
 **步骤 n，优化器：**
 
@@ -181,7 +181,7 @@ graph LR
 
 HSDP 中的梯度平均是两个独立 reduce 的流水线：
 
-1. **阶段一——分片 reduce**（`dist.reduce`，`ReduceOp.AVG`，在 `dp_group` 上）：对一个 replicate 行内的 `G` 个 rank 的梯度取均值，将分片均值结果发送到分片 owner rank。运行于 `reduce_stream`（高优先级，节点内 NVLink）。
+1. **阶段一——分片 reduce**（在 `dp_group` 上执行 `dist.reduce`，Ascend NPU 下将 `ReduceOp.AVG` 下沉为 `ReduceOp.SUM` 加 owner 侧 `1/G` 缩放；1D 非 HSDP 均衡分组会合并为 `dist.reduce_scatter_tensor`）：对一个 replicate 行内的 `G` 个 rank 的梯度取均值，将分片均值结果发送到分片 owner rank。运行于 `reduce_stream`（高优先级，节点内 NVLink）。
 2. **阶段二——replicate reduce**（`dist.reduce`，`ReduceOp.AVG`，在 `replicate_group` 上）：对 `R` 个 replicate 行的阶段一输出取均值，将全局均值梯度发送到全局 owner rank。运行于 `replicate_broadcast_stream`（默认优先级，跨节点 IB/RoCE）。
 
 净除数为 `G·R`，等价于对全体 rank 的单次 all-reduce。两阶段流水线使用不同 stream，使不同层的阶段一和阶段二得以重叠。
