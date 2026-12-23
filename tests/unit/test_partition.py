@@ -355,3 +355,79 @@ def test_pack_small_params_can_disable_same_layer_merge():
     assert no_pack.packed_allocation_unit_count == 0
     assert no_pack.pack_small_params is False
     assert len(set(no_pack.dp_owners[p] for p in proj_params)) > 1
+
+
+def test_dense_multi_unit_group_rebalance_keeps_pad_ratio_near_floor():
+    """Merged 2-layer VLA-like groups on 8 ranks must keep per-group pad_ratio tight."""
+    mesh = FakeDeviceMesh(8)
+
+    class HeterogeneousLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # Shapes modeled on Qwen3.5-4B decoder layers (meta tensors = zero RAM).
+            self.gate_proj = nn.Linear(2560, 9216, bias=False, device="meta")
+            self.up_proj = nn.Linear(2560, 9216, bias=False, device="meta")
+            self.down_proj = nn.Linear(9216, 2560, bias=False, device="meta")
+            self.q_proj = nn.Linear(2560, 4096, bias=False, device="meta")
+            self.o_proj = nn.Linear(4096, 2560, bias=False, device="meta")
+            self.k_proj = nn.Linear(2560, 1024, bias=False, device="meta")
+            self.v_proj = nn.Linear(2560, 1024, bias=False, device="meta")
+
+    model = nn.Module()
+    model.layers = nn.ModuleList([HeterogeneousLayer() for _ in range(16)])
+
+    def pair_group_key(name: str, _param: nn.Parameter):
+        parts = name.split(".")
+        idx = int(parts[1])
+        return f"pair.{idx // 2}"
+
+    assignment = compute_balanced_assignment(
+        model,
+        mesh,
+        predicate=lambda n, _p: "proj" in n,
+        assignment_group_key_fn=pair_group_key,
+    ).dp_owners
+
+    # Per-group pad_ratio should hit the theoretical floor (~1.30 for
+    # 6x23.6M + 4x10.5M + 1x10.5M(packed k/v) across 8 ranks; plain LPT hits >2.0).
+    for pair_idx in range(8):
+        per_rank = [0] * 8
+        for name, p in model.named_parameters():
+            if pair_group_key(name, p) == f"pair.{pair_idx}":
+                per_rank[assignment[p]] += p.numel()
+        total = sum(per_rank)
+        pad_ratio = (max(per_rank) * 8) / total
+        assert pad_ratio <= 1.35, f"pair.{pair_idx} pad_ratio={pad_ratio:.3f}, per_rank={per_rank}"
+        assert all(v > 0 for v in per_rank), f"pair.{pair_idx} left empty rank: {per_rank}"
+
+    # Global optimizer-cost and numel balance across all 8 ranks must remain tight (< 5%).
+    global_loads = [0] * 8
+    global_costs = [0] * 8
+    for name, p in model.named_parameters():
+        rank = assignment[p]
+        global_loads[rank] += p.numel()
+        global_costs[rank] += _matrix_optimizer_cost_units(name, p)
+    numel_imbalance = (max(global_loads) - min(global_loads)) / max(global_loads)
+    cost_imbalance = (max(global_costs) - min(global_costs)) / max(global_costs)
+    assert numel_imbalance < 0.10, f"global numel imbalance={numel_imbalance:.1%}, loads={global_loads}"
+    assert cost_imbalance < 0.05, f"global cost imbalance={cost_imbalance:.1%}, costs={global_costs}"
+
+
+def test_sparse_group_with_at_most_world_units_is_unchanged():
+    """Groups with <= world_size units (or a single giant tensor) are not rebalanced."""
+    mesh = FakeDeviceMesh(8)
+    model = nn.Module()
+    model.layers = nn.ModuleList(
+        [MiniTransformerBlock(hidden=1024, intermediate=8192) for _ in range(2)]
+    )
+    assignment = compute_balanced_assignment(
+        model, mesh, predicate=lambda n, _p: "proj" in n
+    ).dp_owners
+    # Each layer has 5 large units + 1 small unit = 6 <= 8 slots: all distinct.
+    for layer_idx in range(2):
+        large_ranks = [
+            assignment[p]
+            for n, p in model.named_parameters()
+            if f"layers.{layer_idx}." in n and "proj" in n and p.numel() >= SMALL_PARAM_THRESHOLD
+        ]
+        assert len(large_ranks) == len(set(large_ranks))

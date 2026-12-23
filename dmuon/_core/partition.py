@@ -463,6 +463,107 @@ def compute_balanced_assignment(
         shard_column_cost_loads[best_slot[0]] += total_cost
         layer_usage[layer_id].add(best_slot)
 
+    # Per-group numel-cap rebalancing for dense multi-unit groups.
+    # Global LPT tracks only a boolean ``s in used_slots`` per group. Once a
+    # communication group has more allocation units than owner slots (for
+    # example a 2-layer composite group on 8 ranks or a 6-unit transformer
+    # layer on 4 ranks), every slot has ``used_slots=True`` and global LPT can
+    # stack additional medium projections onto a rank that already holds the
+    # largest projection in that group. That inflates ``max_owner_numel`` and
+    # the padding ratio ``max_owner_numel * W / sum_numel`` of coalesced
+    # group collectives (all-gather / reduce-scatter).
+    #
+    # Rebalancing eligible dense non-TP groups under a per-group numel cap
+    # ``max(max_unit, 1.10 * sum_numel / W)`` keeps per-group padding close to
+    # its theoretical floor while continuing to balance global optimizer cost
+    # and numel across ranks (and shard columns in HSDP). Sparse groups with
+    # ``len(units) <= len(slots)`` or dominated by one giant tensor
+    # (``max_unit * W > 1.65 * sum_numel``) are left untouched.
+    if owner_strategy == "lpt" and max_owners_per_group is None and len(slots) > 1:
+        units_by_group: dict[str, list[tuple[list[nn.Parameter], int, int]]] = defaultdict(list)
+        tp_groups: set[str] = set()
+        for params_list, layer_id, total_numel, total_cost in alloc_units:
+            if layer_id is None:
+                continue
+            gkey = str(layer_id)
+            if any(is_tp_sharded(p, dp_mesh_dim_names) for p in params_list):
+                tp_groups.add(gkey)
+                continue
+            units_by_group[gkey].append((params_list, total_numel, total_cost))
+
+        rebalance_groups: list[
+            tuple[str, list[tuple[list[nn.Parameter], int, int]], int, int]
+        ] = []
+        rebalanced_keys: set[str] = set()
+        for gkey, units in sorted(units_by_group.items()):
+            if gkey in tp_groups or len(units) <= len(slots):
+                continue
+            sum_numel = sum(u[1] for u in units)
+            max_unit = max(u[1] for u in units)
+            if max_unit * len(slots) > int(1.65 * max(1, sum_numel)):
+                continue
+            units.sort(
+                key=lambda u: (
+                    -u[1],
+                    -u[2],
+                    ",".join(param_names.get(p, "") for p in u[0]),
+                )
+            )
+            rebalance_groups.append((gkey, units, sum_numel, max_unit))
+            rebalanced_keys.add(gkey)
+
+        if rebalance_groups:
+            # Rebuild global load baselines from all non-rebalanced units so
+            # rebalanced groups still fill global optimizer/numel gaps evenly.
+            rank_loads = {slot: 0 for slot in slots}
+            rank_cost_loads = {slot: 0 for slot in slots}
+            shard_column_loads = {s: 0 for s in range(shard_size)}
+            shard_column_cost_loads = {s: 0 for s in range(shard_size)}
+            for params_list, layer_id, total_numel, total_cost in alloc_units:
+                if (
+                    layer_id is not None
+                    and str(layer_id) in rebalanced_keys
+                    and not any(is_tp_sharded(p, dp_mesh_dim_names) for p in params_list)
+                ):
+                    continue
+                slot = assignment[params_list[0]]
+                rank_loads[slot] += total_numel
+                rank_cost_loads[slot] += total_cost
+                shard_column_loads[slot[0]] += total_numel
+                shard_column_cost_loads[slot[0]] += total_cost
+
+            for _gkey, units, sum_numel, max_unit in rebalance_groups:
+                grp_numel: dict[OwnerCoord, int] = {slot: 0 for slot in slots}
+                cap = max(max_unit, (110 * sum_numel) // (100 * len(slots)))
+                for params_list, total_numel, total_cost in units:
+                    best_slot = min(
+                        slots,
+                        key=lambda s: (
+                            max(0, grp_numel[s] + total_numel - cap),
+                            grp_numel[s] > 0,
+                            (
+                                shard_column_cost_loads[s[0]]
+                                if is_hsdp and hsdp_column_balance
+                                else 0
+                            ),
+                            rank_cost_loads[s],
+                            (
+                                shard_column_loads[s[0]]
+                                if is_hsdp and hsdp_column_balance
+                                else 0
+                            ),
+                            rank_loads[s],
+                            grp_numel[s],
+                        ),
+                    )
+                    for p in params_list:
+                        assignment[p] = best_slot
+                    grp_numel[best_slot] += total_numel
+                    rank_loads[best_slot] += total_numel
+                    rank_cost_loads[best_slot] += total_cost
+                    shard_column_loads[best_slot[0]] += total_numel
+                    shard_column_cost_loads[best_slot[0]] += total_cost
+
     # Preserve 1D dp_owners shape when no replicate mesh is configured, so
     # existing call sites, tests and checkpoints continue to see plain ints.
     matrix_assignment = {

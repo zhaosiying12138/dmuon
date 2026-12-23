@@ -137,3 +137,74 @@ def test_resolver_strict_raises_on_unmatched_param():
             hook_boundary_resolver=lambda _name, _param: None,
             strict=True,
         )
+
+
+def test_composite_proxy_boundary_orders_prefetch_and_is_discovered_by_iter():
+    """Non-submodule proxy boundaries derive order & discovery from param parent modules."""
+    from types import SimpleNamespace
+
+    from dmuon.api import (
+        _attach_dedicated_state,
+        _earliest_param_module,
+        _link_forward_prefetch_states,
+    )
+    from dmuon.utils import iter_dedicated_states
+
+    model = ToyVLA(d=16, n_vit=2, n_dec=4)
+    # Create two non-submodule proxy modules wrapping layers[0..1] and layers[2..3]
+    # with NO special magic attributes (such as _dmuon_member_modules).
+    proxy_late = nn.Module()
+    proxy_early = nn.Module()
+    assert proxy_early not in list(model.modules())
+    assert proxy_late not in list(model.modules())
+
+    state_late = SimpleNamespace(
+        module=proxy_late,
+        group=SimpleNamespace(
+            params=[
+                SimpleNamespace(module=model.layers[2].self_attn.fc1),
+                SimpleNamespace(module=model.layers[3].mlp.fc2),
+            ]
+        ),
+        _next_group=None,
+        _next_groups=[],
+    )
+    state_early = SimpleNamespace(
+        module=proxy_early,
+        group=SimpleNamespace(
+            params=[
+                SimpleNamespace(module=model.layers[0].self_attn.fc1),
+                SimpleNamespace(module=model.layers[1].mlp.fc2),
+            ]
+        ),
+        _next_group=None,
+        _next_groups=[],
+    )
+    state_vit = SimpleNamespace(
+        module=model.visual,
+        group=SimpleNamespace(params=[SimpleNamespace(module=model.visual.blocks[0].attn.fc1)]),
+        _next_group=None,
+        _next_groups=[],
+    )
+
+    module_order = {id(mod): idx for idx, mod in enumerate(model.modules())}
+    for state in (state_late, state_early, state_vit):
+        anchor = (
+            None
+            if id(state.module) in module_order
+            else _earliest_param_module(state, module_order)
+        )
+        _attach_dedicated_state(state.module, state, anchor_module=anchor)
+
+    comm_ctx = SimpleNamespace(all_states=[])
+    _link_forward_prefetch_states(model, [state_late, state_early, state_vit], comm_ctx)
+
+    # Topological order: visual -> proxy_early (layers 0..1) -> proxy_late (layers 2..3).
+    assert comm_ctx.all_states == [state_vit, state_early, state_late]
+    assert state_vit._next_group is state_early.group
+    assert state_early._next_group is state_late.group
+    assert state_late._next_group is None
+
+    # iter_dedicated_states(model) discovers every state once in model-walk order.
+    discovered = list(iter_dedicated_states(model))
+    assert discovered == [state_vit, state_early, state_late]

@@ -117,6 +117,32 @@ def _module_fqn_map(model: nn.Module) -> dict[nn.Module, str]:
     return {module: name for name, module in model.named_modules()}
 
 
+def _earliest_param_module(
+    state: DedicatedState,
+    module_order: Mapping[int, int],
+) -> Optional[nn.Module]:
+    """Return the earliest model submodule owning any parameter in ``state``.
+
+    Used when ``hook_boundary_resolver`` returns a composite proxy ``nn.Module``
+    that is not registered as a submodule of ``model``: deriving position and
+    walk discovery directly from the state's parameter parent modules keeps
+    forward-prefetch ordering and ``iter_dedicated_states(model)`` accurate
+    without requiring callers to annotate custom proxy attributes.
+    """
+    best_idx = len(module_order)
+    best_mod: Optional[nn.Module] = None
+    group = getattr(state, "group", None)
+    for p in getattr(group, "params", ()):
+        mod = getattr(p, "module", None)
+        if mod is None:
+            continue
+        idx = module_order.get(id(mod))
+        if idx is not None and idx < best_idx:
+            best_idx = idx
+            best_mod = mod
+    return best_mod
+
+
 def _link_forward_prefetch_states(
     model: nn.Module,
     states: list[DedicatedState],
@@ -128,14 +154,23 @@ def _link_forward_prefetch_states(
     necessarily the order in which modules run forward.  Forward prefetch must
     target the next module in the actual model walk; otherwise unshard
     collectives are issued too late and show up as exposed communication before
-    each layer.
+    each layer.  For non-submodule composite proxy boundaries, topological
+    position is derived from the earliest model submodule owning any parameter
+    in that group.
     """
 
     module_order = {id(module): idx for idx, module in enumerate(model.modules())}
-    ordered = sorted(
-        states,
-        key=lambda state: module_order.get(id(state.module), len(module_order)),
-    )
+
+    def _state_module_order(state: DedicatedState) -> int:
+        direct_idx = module_order.get(id(state.module))
+        if direct_idx is not None:
+            return direct_idx
+        anchor = _earliest_param_module(state, module_order)
+        if anchor is not None:
+            return module_order[id(anchor)]
+        return len(module_order)
+
+    ordered = sorted(states, key=_state_module_order)
     for state in ordered:
         state._next_group = None
         state._next_groups = []
@@ -145,12 +180,21 @@ def _link_forward_prefetch_states(
     comm_ctx.all_states[:] = ordered
 
 
-def _attach_dedicated_state(module: nn.Module, state: DedicatedState) -> None:
+def _attach_dedicated_state(
+    module: nn.Module,
+    state: DedicatedState,
+    *,
+    anchor_module: Optional[nn.Module] = None,
+) -> None:
+    """Attach ``state`` to ``module`` (and ``anchor_module`` for proxy boundaries)."""
     states = list(getattr(module, "_dedicated_states", ()))
-    states.append(state)
+    if state not in states:
+        states.append(state)
     module._dedicated_states = states
     if not hasattr(module, "_dedicated_state"):
         module._dedicated_state = state
+    if anchor_module is not None and anchor_module is not module:
+        _attach_dedicated_state(anchor_module, state)
 
 
 def _policy_group_key(d_param) -> tuple[object, ...]:
@@ -943,6 +987,7 @@ def dedicate_params(
 
     all_states: list[DedicatedState] = []
     module_fqns = {id(module): name or "<root>" for name, module in model.named_modules()}
+    module_order = {id(module): idx for idx, module in enumerate(model.modules())}
     _validate_policy_hook_boundaries(layer_to_dparams, module_fqns)
     for (layer_module, _policy_key), d_params in layer_to_dparams.items():
         group = DedicatedParamGroup(
@@ -950,12 +995,19 @@ def dedicate_params(
             comm_ctx,
             delay_stage2_to_optimizer=delay_stage2_to_optimizer,
         )
-        base_name = module_fqns.get(id(layer_module), "<unknown>")
+        state = DedicatedState(layer_module, group, comm_ctx, reshard_after_forward)
+        anchor = (
+            None
+            if id(layer_module) in module_order
+            else _earliest_param_module(state, module_order)
+        )
+        base_name = module_fqns.get(id(layer_module))
+        if base_name is None:
+            base_name = f"{module_fqns[id(anchor)]}(proxy)" if anchor is not None else "<unknown>"
         group._debug_name = (
             base_name if is_legacy_single_domain else f"{base_name}[{group._domain_name}]"
         )
-        state = DedicatedState(layer_module, group, comm_ctx, reshard_after_forward)
-        _attach_dedicated_state(layer_module, state)
+        _attach_dedicated_state(layer_module, state, anchor_module=anchor)
         all_states.append(state)
 
     # Link states for forward prefetch in actual module order, not owner
@@ -1153,17 +1205,26 @@ def dedicate_params_ddp(
 
     all_states: list[DedicatedState] = []
     module_fqns = {id(module): name or "<root>" for name, module in model.named_modules()}
+    module_order = {id(module): idx for idx, module in enumerate(model.modules())}
     _validate_policy_hook_boundaries(layer_to_dparams, module_fqns)
     for (layer_module, _policy_key), d_params in layer_to_dparams.items():
         group = DedicatedParamGroupDDP(d_params, comm_ctx)
-        group._debug_name = module_fqns.get(id(layer_module), "<unknown>")
         # ``reshard_after_forward`` is meaningless on the DDP path (no
         # storage to free). Pass False so DedicatedState skips the
         # ``group.reshard()`` call in post-forward. On DDP groups
         # ``reshard`` is a no-op either way — this just avoids an
         # unnecessary attribute touch.
         state = DedicatedState(layer_module, group, comm_ctx, reshard_after_forward=False)
-        _attach_dedicated_state(layer_module, state)
+        anchor = (
+            None
+            if id(layer_module) in module_order
+            else _earliest_param_module(state, module_order)
+        )
+        base_name = module_fqns.get(id(layer_module))
+        if base_name is None:
+            base_name = f"{module_fqns[id(anchor)]}(proxy)" if anchor is not None else "<unknown>"
+        group._debug_name = base_name
+        _attach_dedicated_state(layer_module, state, anchor_module=anchor)
         all_states.append(state)
 
     _link_forward_prefetch_states(model, all_states, comm_ctx)
@@ -1346,12 +1407,21 @@ def dedicate_params_ddp_tp(
 
     all_states: list[DedicatedState] = []
     module_fqns = {id(module): name or "<root>" for name, module in model.named_modules()}
+    module_order = {id(module): idx for idx, module in enumerate(model.modules())}
     _validate_policy_hook_boundaries(layer_to_dparams, module_fqns)
     for (layer_module, _policy_key), d_params in layer_to_dparams.items():
         group = DedicatedParamGroupDDP(d_params, comm_ctx)
-        group._debug_name = module_fqns.get(id(layer_module), "<unknown>")
         state = DedicatedState(layer_module, group, comm_ctx, reshard_after_forward=False)
-        _attach_dedicated_state(layer_module, state)
+        anchor = (
+            None
+            if id(layer_module) in module_order
+            else _earliest_param_module(state, module_order)
+        )
+        base_name = module_fqns.get(id(layer_module))
+        if base_name is None:
+            base_name = f"{module_fqns[id(anchor)]}(proxy)" if anchor is not None else "<unknown>"
+        group._debug_name = base_name
+        _attach_dedicated_state(layer_module, state, anchor_module=anchor)
         all_states.append(state)
 
     _link_forward_prefetch_states(model, all_states, comm_ctx)
