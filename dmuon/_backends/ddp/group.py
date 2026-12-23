@@ -46,6 +46,7 @@ from dmuon._backends.fsdp2.group import (
     _split_for_scatter,
     _tp_gather_buffer_reuse_enabled,
     _tp_scatter_buffer_reuse_enabled,
+    _use_npu_sum_postscale,
 )
 
 from .param import DedicatedParamDDP
@@ -282,6 +283,8 @@ class DedicatedParamGroupDDP:
         with self._device_module.stream(reduce_stream):
             work = [p for p in self.params if p._orig_param.grad is not None]
             if work:
+                dp_ws = int(dp_group.size()) if hasattr(dp_group, "size") else 1
+                owner_postscale: dict[tuple[torch.dtype, torch.device], list[torch.Tensor]] = {}
                 with dist._coalescing_manager(group=dp_group, device=self.device):
                     for p in work:
                         grad = p._orig_param.grad
@@ -289,14 +292,28 @@ class DedicatedParamGroupDDP:
                         gdata = p.local_grad_for_reduce(grad).data.contiguous()
                         if p._grad_dtype is not None and gdata.dtype != p._grad_dtype:
                             gdata = gdata.to(p._grad_dtype)
+                        use_ps = _use_npu_sum_postscale(
+                            gdata.device, dist.ReduceOp.AVG, dp_ws, gdata.dtype
+                        )
                         dist.reduce(
                             gdata,
                             dst=self._global_owner_ranks[p.owner_rank],
-                            op=dist.ReduceOp.AVG,
+                            op=dist.ReduceOp.SUM if use_ps else dist.ReduceOp.AVG,
                             group=dp_group,
                         )
                         p.clear_live_grad()
                         self._pending_reduce.append((gdata.view(-1), [p]))
+                        if use_ps and p.is_owner:
+                            owner_postscale.setdefault((gdata.dtype, gdata.device), []).append(
+                                gdata
+                            )
+                if owner_postscale:
+                    inv_dp_ws = 1.0 / float(dp_ws)
+                    for g_list in owner_postscale.values():
+                        if len(g_list) == 1:
+                            g_list[0].mul_(inv_dp_ws)
+                        else:
+                            torch._foreach_mul_(g_list, inv_dp_ws)
 
         self._post_reduce_event = reduce_stream.record_event()
 

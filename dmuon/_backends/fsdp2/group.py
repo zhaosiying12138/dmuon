@@ -296,6 +296,28 @@ def _clear_raw_grad(p):
         p._layout_grad_owned = False
 
 
+# Ascend HCCL ReduceOp.AVG incurs extra collective-side scaling overhead
+# compared to ReduceOp.SUM followed by owner-side 1/world_size scaling (and
+# triggers a severe fallback path on HCCL reduce_scatter_tensor). For
+# FP16/BF16 we cap lowering to <= 16 participating ranks to avoid unscaled
+# SUM dynamic-range saturation before scaling; FP32 lowers unconditionally.
+_NPU_LOW_PRECISION_SUM_POSTSCALE_MAX_RANKS = 16
+
+
+def _use_npu_sum_postscale(
+    device: torch.device,
+    reduce_op: dist.ReduceOp,
+    world_size: int,
+    dtype: torch.dtype,
+) -> bool:
+    """Return True when AVG should lower to SUM + owner-side ``1/world_size`` scaling."""
+    if device.type != "npu" or reduce_op != dist.ReduceOp.AVG or world_size <= 1:
+        return False
+    if dtype in (torch.float16, torch.bfloat16):
+        return world_size <= _NPU_LOW_PRECISION_SUM_POSTSCALE_MAX_RANKS
+    return True
+
+
 def _foreach_copy_buckets(
     buckets: dict[tuple[torch.dtype, torch.device], tuple[list[torch.Tensor], list[torch.Tensor]]],
 ) -> None:
@@ -1277,6 +1299,7 @@ class DedicatedParamGroup:
         sharded_stage2_pending: list[tuple[torch.Tensor, DedicatedParam]] = []
         dp_group = self._dp_group
         my_shard_rank = dp_group.rank()
+        dp_ws = int(dp_group.size()) if hasattr(dp_group, "size") else 1
 
         group_name = str(getattr(self, "_debug_name", None) or f"group_{id(self):x}")
 
@@ -1301,6 +1324,7 @@ class DedicatedParamGroup:
                     )
                 ]
                 if normal_work:
+                    owner_postscale: dict[tuple[torch.dtype, torch.device], list[torch.Tensor]] = {}
                     with dist._coalescing_manager(group=dp_group, device=self.device):
                         for p in normal_work:
                             if p._accumulated_grad is not None:
@@ -1308,18 +1332,32 @@ class DedicatedParamGroup:
                             grad = _get_grad_for_reduce(p, merge_accumulated=True)
                             grad = grad.contiguous()
                             grad.record_stream(reduce_stream)
+                            use_ps = _use_npu_sum_postscale(
+                                grad.device, reduce_op, dp_ws, grad.dtype
+                            )
                             dist.reduce(
                                 grad,
                                 dst=self._global_owner_ranks[p.owner_rank],
-                                op=reduce_op,
+                                op=dist.ReduceOp.SUM if use_ps else reduce_op,
                                 group=dp_group,
                             )
                             _clear_raw_grad(p)
                             self._pending_reduce.append((grad.view(-1), [p]))
+                            if use_ps and my_shard_rank == p.owner_shard:
+                                owner_postscale.setdefault((grad.dtype, grad.device), []).append(
+                                    grad
+                                )
                             # Only the shard-owner rank holds the post-Stage-1 grad
                             # and therefore participates in Stage-2.
                             if has_replicate and my_shard_rank == p.owner_shard:
                                 stage2_pending.append((grad, p))
+                    if owner_postscale:
+                        inv_dp_ws = 1.0 / float(dp_ws)
+                        for g_list in owner_postscale.values():
+                            if len(g_list) == 1:
+                                g_list[0].mul_(inv_dp_ws)
+                            else:
+                                torch._foreach_mul_(g_list, inv_dp_ws)
 
                 sharded_work = [
                     p
@@ -1329,6 +1367,7 @@ class DedicatedParamGroup:
                     and (_raw_grad(p) is not None or p._accumulated_grad is not None)
                 ]
                 if sharded_work:
+                    sharded_postscale: list[torch.Tensor] = []
                     with dist._coalescing_manager(group=dp_group, device=self.device):
                         for p in sharded_work:
                             assert p._sharded_adamw_reduce_input is not None
@@ -1346,16 +1385,25 @@ class DedicatedParamGroup:
                                 dtype=reduce_input.dtype,
                                 device=reduce_input.device,
                             )
+                            use_ps = _use_npu_sum_postscale(
+                                reduce_input.device, reduce_op, dp_ws, reduce_input.dtype
+                            )
                             dist.reduce_scatter_tensor(
                                 sharded_grad,
                                 reduce_input,
-                                op=reduce_op,
+                                op=dist.ReduceOp.SUM if use_ps else reduce_op,
                                 group=dp_group,
                             )
                             _clear_raw_grad(p)
                             self._pending_reduce.append((sharded_grad, [p]))
+                            if use_ps:
+                                sharded_postscale.append(sharded_grad)
                             if has_replicate:
                                 sharded_stage2_pending.append((sharded_grad, p))
+                    if sharded_postscale:
+                        inv_dp_ws = 1.0 / float(dp_ws)
+                        for sg in sharded_postscale:
+                            sg.mul_(inv_dp_ws)
 
         stage1_event = reduce_stream.record_event()
         self._stage1_reduce_event = stage1_event
@@ -1439,21 +1487,36 @@ class DedicatedParamGroup:
                     if partial is not None:
                         partial.record_stream(replicate_stream)
                         grad.view(-1).add_(partial)
+                rep_ws = int(replicate_group.size()) if hasattr(replicate_group, "size") else 1
+                rep_postscale: list[torch.Tensor] = []
+                my_rep = int(replicate_group.rank()) if hasattr(replicate_group, "rank") else 0
                 with dist._coalescing_manager(group=replicate_group, device=self.device):
                     for grad, p in stage2_pending:
+                        use_ps = _use_npu_sum_postscale(
+                            grad.device, reduce_op, rep_ws, grad.dtype
+                        )
+                        wire_op = dist.ReduceOp.SUM if use_ps else reduce_op
                         if _adamw_replicate_allreduce_enabled(p) or _sharded_adamw_enabled(p):
                             dist.all_reduce(
                                 grad,
-                                op=reduce_op,
+                                op=wire_op,
                                 group=replicate_group,
                             )
+                            if use_ps:
+                                rep_postscale.append(grad)
                         else:
                             dist.reduce(
                                 grad,
                                 dst=p._owner_replicate_global_rank,
-                                op=reduce_op,
+                                op=wire_op,
                                 group=replicate_group,
                             )
+                            if use_ps and my_rep == p.owner_replicate:
+                                rep_postscale.append(grad)
+                if rep_postscale:
+                    inv_rep_ws = 1.0 / float(rep_ws)
+                    for grad in rep_postscale:
+                        grad.mul_(inv_rep_ws)
                 if profile_end is not None:
                     profile_end.record(replicate_stream)
         event = replicate_stream.record_event()
